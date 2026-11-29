@@ -32,6 +32,8 @@ struct TaskGroupShared<S> {
     )>,
     new_task_groups: Vec<Box<dyn TaskGroupTrait>>,
     predicates: Vec<Option<fn(&S)->bool>>,
+    group_handles: Slab<TaskGroupHandleInfo>,
+    group_handle_predicates: Vec<Option<fn(&S)->bool>>,
 }
 
 impl<S: 'static, C: 'static> TaskGroup<S, C> {
@@ -55,6 +57,8 @@ impl<S: 'static, C: 'static> TaskGroup<S, C> {
                 new_tasks: Vec::new(),
                 new_task_groups: Vec::new(),
                 predicates: Vec::new(),
+                group_handles: Slab::new(),
+                group_handle_predicates: Vec::new(),
             })),
             context,
             executor_shared: None,
@@ -101,8 +105,15 @@ impl<S: 'static, C: 'static> TaskGroup<S, C> {
     }
 
     pub(crate) fn get_handle(&self) -> TaskGroupHandle<S> {
+        let mut shared_mut = self.shared.borrow_mut();
+        let handle_info = TaskGroupHandleInfo { waker: Waker::noop().clone() };
+        let handle_index = shared_mut.group_handles.insert(handle_info);
+        if handle_index >= shared_mut.group_handle_predicates.len() {
+            shared_mut.group_handle_predicates.resize(handle_index + 1, None);
+        }
         TaskGroupHandle {
             task_group_shared: self.shared.clone(),
+            handle_index,
         }
     }
 }
@@ -176,6 +187,19 @@ impl<S, C> TaskGroupTrait for TaskGroup<S, C> {
                 let task = Task { future };
                 entry.insert(TaskEntry { task, waker });
                 shared.queue.push(task_index);
+            }
+        }
+
+        // at last check predicates of TaskGroupHandle
+        {
+            let mut shared_ref_mut = self.shared.borrow_mut();
+            let shared = &mut *shared_ref_mut;
+            for (handle_index, predicate) in shared.group_handle_predicates.iter().enumerate() {
+                if let Some(predicate) = predicate {
+                    if predicate(&shared.state) {
+                        shared.group_handles[handle_index].waker.wake_by_ref();
+                    }
+                }
             }
         }
     }
@@ -532,10 +556,63 @@ where
 #[must_use]
 pub struct TaskGroupHandle<S> {
     task_group_shared: Rc<RefCell<TaskGroupShared<S>>>,
+    handle_index: usize,
+}
+
+struct TaskGroupHandleInfo {
+    waker: Waker,
 }
 
 impl<S> TaskGroupHandle<S> {
+    pub fn access<R, F: FnOnce(&S) -> R>(&self, f: F) -> R {
+        let shared = self.task_group_shared.borrow();
+        f(&shared.state)
+    }
+    pub fn modify<R, F: FnOnce(&mut S) -> R>(&mut self, f: F) -> R {
+        let shared = &mut *self.task_group_shared.borrow_mut();
+        let r = f(&mut shared.state);
+        shared.state_changed = true;
+        r
+    }
+    pub async fn wait_until(&mut self, predicate: fn(&S) -> bool) {
+        {
+            let waker = poll_fn(|cx| Poll::Ready(cx.waker().clone())).await;
+            let mut shared = self.task_group_shared.borrow_mut();
+            shared.group_handles[self.handle_index].waker = waker;
+            shared.group_handle_predicates[self.handle_index] = Some(predicate);
+        }
 
+        struct WaitUntil<'a, S> {
+            handle: &'a mut TaskGroupHandle<S>,
+        }
+
+        impl<'a, S> Future for WaitUntil<'a, S> {
+            type Output = ();
+        
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                let self_mut = self.as_mut();
+                let handle = &self_mut.handle;
+                let mut shared_mut = handle.task_group_shared.borrow_mut();
+                let predicate = shared_mut.group_handle_predicates[handle.handle_index].as_ref().unwrap();
+                let ready = predicate(&shared_mut.state);
+                if ready {
+                    Poll::Ready(())
+                } else {
+                    shared_mut.group_handles[handle.handle_index].waker.clone_from(cx.waker());
+                    Poll::Pending
+                }
+            }
+        }
+
+        impl<'a, S> Drop for WaitUntil<'a, S> {
+            fn drop(&mut self) {
+                let mut shared_mut = self.handle.task_group_shared.borrow_mut();
+                shared_mut.group_handle_predicates[self.handle.handle_index] = None;        
+            }
+        }
+
+        WaitUntil { handle: self }.await;
+    }
 }
 
 impl<S> From<TaskGroupHandle<S>> for () {
@@ -543,6 +620,7 @@ impl<S> From<TaskGroupHandle<S>> for () {
         ()
     }
 }
+
 
 #[cfg(test)]
 mod tests {
