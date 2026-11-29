@@ -52,7 +52,9 @@ impl Executor {
         let mut waked_task_groups = Vec::new();
         loop {
             while let Ok((task_group_index, task_index)) = self.shared.queue.pop() {
-                let entry = &mut self.task_groups[task_group_index];
+                let Some(entry) = self.task_groups.get_mut(task_group_index) else {
+                    continue;
+                };
                 entry.task_group.wake_task(task_index);
 
                 if !waked_task_groups.contains(&task_group_index) {

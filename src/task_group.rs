@@ -14,6 +14,8 @@ use crate::context::DyadContext;
 use crate::executor::ExecutorShared;
 use crate::{ChildDyadContext, task_group};
 
+const INVALID_TASK_INDEX: usize = usize::MAX;
+
 pub(crate) struct TaskGroup<S, C> {
     tasks: Slab<TaskEntry>,
     shared: Rc<RefCell<TaskGroupShared<S>>>,
@@ -34,6 +36,7 @@ struct TaskGroupShared<S> {
     predicates: Vec<Option<fn(&S)->bool>>,
     group_handles: Slab<TaskGroupHandleInfo>,
     group_handle_predicates: Vec<Option<fn(&S)->bool>>,
+    group_waker: Waker,
 }
 
 impl<S: 'static, C: 'static> TaskGroup<S, C> {
@@ -59,6 +62,7 @@ impl<S: 'static, C: 'static> TaskGroup<S, C> {
                 predicates: Vec::new(),
                 group_handles: Slab::new(),
                 group_handle_predicates: Vec::new(),
+                group_waker: Waker::noop().clone(),
             })),
             context,
             executor_shared: None,
@@ -74,6 +78,9 @@ impl<S: 'static, C: 'static> TaskGroup<S, C> {
     {
         let entry = self.tasks.vacant_entry();
         let task_index = entry.key();
+        if task_index == INVALID_TASK_INDEX {
+            panic!("task index out of bound");
+        }
 
         let mut shared = self.shared.clone();
         let context = self.context.clone();
@@ -135,7 +142,7 @@ impl<S, C> TaskGroupTrait for TaskGroup<S, C> {
             dead_tasks.clear();
             let mut shared_ref_mut = self.shared.borrow_mut();
             let shared = &mut *shared_ref_mut;
-            if shared.queue.is_empty() {
+            if !shared.state_changed && shared.queue.is_empty() {
                 break;
             }
             let bitmap_chunk = shared.queue.take_bitmap_chunk(last_chunk_index);
@@ -205,8 +212,10 @@ impl<S, C> TaskGroupTrait for TaskGroup<S, C> {
     }
 
     fn wake_task(&mut self, task_index: usize) {
-        let shared = &mut *self.shared.borrow_mut();
-        shared.queue.push(task_index);
+        if task_index != INVALID_TASK_INDEX {
+            let shared = &mut *self.shared.borrow_mut();
+            shared.queue.push(task_index);
+        }
     }
 
     fn is_live(&self) -> bool {
@@ -221,6 +230,15 @@ impl<S, C> TaskGroupTrait for TaskGroup<S, C> {
                 task_index,
             }));
             entry.waker = waker;
+        }
+
+        {
+            let group_waker = Waker::from(Arc::new(TaskWaker {
+                executor_shared: executor_shared.clone(),
+                task_group_id,
+                task_index: INVALID_TASK_INDEX,
+            }));
+            self.shared.borrow_mut().group_waker = group_waker;            
         }
 
         self.executor_shared = Some(executor_shared);
@@ -572,6 +590,7 @@ impl<S> TaskGroupHandle<S> {
         let shared = &mut *self.task_group_shared.borrow_mut();
         let r = f(&mut shared.state);
         shared.state_changed = true;
+        shared.group_waker.wake_by_ref();
         r
     }
     pub async fn wait_until(&mut self, predicate: fn(&S) -> bool) {
