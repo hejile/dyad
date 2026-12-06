@@ -11,7 +11,8 @@ use std::task::{Context, Poll, Wake, Waker};
 use slab::Slab;
 
 use crate::context::DyadContext;
-use crate::executor::ExecutorShared;
+use crate::executor::{ExecutorScheduler, ExecutorInfo};
+use crate::gc::{GroupRefInfo, RootRefInfo, TaskGroupGCTable};
 use crate::{ChildDyadContext, task_group};
 
 const INVALID_TASK_INDEX: usize = usize::MAX;
@@ -20,11 +21,11 @@ pub(crate) struct TaskGroup<S, C> {
     tasks: Slab<TaskEntry>,
     shared: Rc<RefCell<TaskGroupShared<S>>>,
     context: DyadContext<C>,
-    executor_shared: Option<Arc<ExecutorShared>>,
-    task_group_id: Option<usize>,
 }
 
 struct TaskGroupShared<S> {
+    executor_info: ExecutorInfo,
+    task_group_id: usize,
     state: S,
     state_changed: bool,
     queue: TaskGroupQueue,
@@ -39,21 +40,78 @@ struct TaskGroupShared<S> {
     group_waker: Waker,
 }
 
-impl<S: 'static, C: 'static> TaskGroup<S, C> {
-    pub(crate) fn new(tg: impl IntoTaskGroup<S, C>, context: DyadContext<C>) -> Self {
-        let (state, f) = tg.into_task_group();
-        let task_group = Self::create(state, context);
-        let mut spawner = DyadSpawner {
-            task_group,
+impl<S: 'static> TaskGroupShared<S> {
+    fn add_task<C: 'static>(
+        this: &Rc<RefCell<Self>>,
+        f: impl for<'a> AsyncFnOnce(&'a mut DyadHandle<S, C>) + 'static,
+        context: DyadContext<C>,
+    ) {
+        let task_group_shared = this.clone();
+        let task_index_ref_cell = Rc::new(RefCell::new(0usize));
+        let task_index = task_index_ref_cell.clone();
+        let task_future = async move {
+            let task_index = *task_index.borrow();
+            let mut dyad_handle = DyadHandle {
+                task_group_shared: &task_group_shared,
+                task_index,
+                context,
+                phantom: PhantomData,
+            };
+            f(&mut dyad_handle).await;
         };
-        f(&mut spawner);
-        spawner.task_group
+        this.borrow_mut()
+            .new_tasks
+            .push((Box::pin(task_future), task_index_ref_cell));
+    }
+}
+
+impl<S: 'static, C: 'static> TaskGroup<S, C> {
+    pub fn new<TG>(
+        executor_info: ExecutorInfo,
+        tg: TG,
+        context: DyadContext<C>
+    ) -> Self
+        where TG: IntoTaskGroup<State = S, Context = C>
+    {
+        let id = executor_info.gc_table.allocate_node(!TG::SHUTDOWN_ON_LAST_HANDLE_DROP);
+        let (state, f) = tg.into_task_group();
+        let task_group = TaskGroup::create(executor_info, state, context.clone(), id);
+        TaskGroupShared::add_task(&task_group.shared, f, context);
+        task_group
     }
 
-    fn create(state: S, context: DyadContext<C>) -> Self {
+    pub fn new_unbound<TG>(
+        executor_info: ExecutorInfo,
+        tg: TG,
+        context: DyadContext<C>
+    ) -> (Self, UnboundHandle<TG>)
+        where TG: IntoTaskGroup<State = S, Context = C>
+    {
+        let gc_table = executor_info.gc_table.clone();
+        let task_group = Self::new(executor_info, tg, context);
+        let id = task_group.id();
+        let tmp_handle = TG::new_handle(TaskScopedRef::<'static, TG::State> {
+            task_group_shared: task_group.shared.clone(),
+            handle_index: 0, // we don't use this handle, so it's ok to not create real entry in group_handles
+            gc_info: GroupRefInfo { gc_table, source: id, target: id }, // self reference ref for temp use
+            phantom: PhantomData,
+        });
+        let handle = tmp_handle.into_unbound();
+        (task_group, handle)
+    }
+
+    fn create(executor_info: ExecutorInfo, state: S, context: DyadContext<C>, id: usize) -> Self {
+        let group_waker = Waker::from(Arc::new(TaskWaker {
+            executor_scheduler: executor_info.scheduler.clone(),
+            task_group_id: id,
+            task_index: INVALID_TASK_INDEX,
+        }));
+
         TaskGroup {
             tasks: Slab::new(),
             shared: Rc::new(RefCell::new(TaskGroupShared {
+                executor_info,
+                task_group_id: id,
                 state,
                 state_changed: false,
                 queue: TaskGroupQueue::new(),
@@ -62,11 +120,9 @@ impl<S: 'static, C: 'static> TaskGroup<S, C> {
                 predicates: Vec::new(),
                 group_handles: Slab::new(),
                 group_handle_predicates: Vec::new(),
-                group_waker: Waker::noop().clone(),
+                group_waker,
             })),
             context,
-            executor_shared: None,
-            task_group_id: None,
         }
     }
 
@@ -98,42 +154,31 @@ impl<S: 'static, C: 'static> TaskGroup<S, C> {
             future: Box::pin(future),
         };
 
-        let waker = if let Some(executor_shared) = &self.executor_shared {
-            Waker::from(Arc::new(TaskWaker {
-                executor_shared: executor_shared.clone(),
-                task_group_id: self.task_group_id.unwrap(),
-                task_index,
-            }))
-        } else {
-            Waker::noop().clone()
-        };
+        let shared = self.shared.borrow();
+        let waker = Waker::from(Arc::new(TaskWaker {
+            executor_scheduler: shared.executor_info.scheduler.clone(),
+            task_group_id: shared.task_group_id,
+            task_index,
+        }));
         entry.insert(TaskEntry { task, waker });
         task_index
-    }
-
-    pub(crate) fn get_handle(&self) -> TaskGroupHandle<S> {
-        let mut shared_mut = self.shared.borrow_mut();
-        let handle_info = TaskGroupHandleInfo { waker: Waker::noop().clone() };
-        let handle_index = shared_mut.group_handles.insert(handle_info);
-        if handle_index >= shared_mut.group_handle_predicates.len() {
-            shared_mut.group_handle_predicates.resize(handle_index + 1, None);
-        }
-        TaskGroupHandle {
-            task_group_shared: self.shared.clone(),
-            handle_index,
-        }
     }
 }
 
 pub(crate) trait TaskGroupTrait {
+    fn id(&self) -> usize;
     fn schedule(&mut self);
     fn wake_task(&mut self, task_index: usize);
     fn is_live(&self) -> bool;
-    fn attached_to_executor(&mut self, executor_shared: Arc<ExecutorShared>, task_group_id: usize);
+    fn attached_to_executor(&mut self);
     fn take_new_task_groups(&mut self) -> Vec<Box<dyn TaskGroupTrait>>;
 }
 
 impl<S, C> TaskGroupTrait for TaskGroup<S, C> {
+    fn id(&self) -> usize {
+        self.shared.borrow().task_group_id
+    }
+
     fn schedule(&mut self) {
         let mut last_chunk_index = None;
         let mut dead_tasks = Vec::new();
@@ -142,7 +187,7 @@ impl<S, C> TaskGroupTrait for TaskGroup<S, C> {
             dead_tasks.clear();
             let mut shared_ref_mut = self.shared.borrow_mut();
             let shared = &mut *shared_ref_mut;
-            if !shared.state_changed && shared.queue.is_empty() {
+            if !shared.state_changed && shared.queue.is_empty() && shared.new_tasks.is_empty() {
                 break;
             }
             let bitmap_chunk = shared.queue.take_bitmap_chunk(last_chunk_index);
@@ -187,8 +232,8 @@ impl<S, C> TaskGroupTrait for TaskGroup<S, C> {
                 let task_index = entry.key();
                 task_index_ref_cell.replace(task_index);
                 let waker = Waker::from(Arc::new(TaskWaker {
-                    executor_shared: self.executor_shared.as_ref().unwrap().clone(),
-                    task_group_id: self.task_group_id.unwrap(),
+                    executor_scheduler: shared.executor_info.scheduler.clone(),
+                    task_group_id: shared.task_group_id,
                     task_index,
                 }));
                 let task = Task { future };
@@ -222,35 +267,8 @@ impl<S, C> TaskGroupTrait for TaskGroup<S, C> {
         !self.tasks.is_empty()
     }
 
-    fn attached_to_executor(&mut self, executor_shared: Arc<ExecutorShared>, task_group_id: usize) {
-        for (task_index, entry) in self.tasks.iter_mut() {
-            let waker = Waker::from(Arc::new(TaskWaker {
-                executor_shared: executor_shared.clone(),
-                task_group_id,
-                task_index,
-            }));
-            entry.waker = waker;
-        }
-
-        {
-            let group_waker = Waker::from(Arc::new(TaskWaker {
-                executor_shared: executor_shared.clone(),
-                task_group_id,
-                task_index: INVALID_TASK_INDEX,
-            }));
-            self.shared.borrow_mut().group_waker = group_waker;            
-        }
-
-        self.executor_shared = Some(executor_shared);
-        self.task_group_id = Some(task_group_id);
-
-        // Newly-attached task groups should poll all existing tasks at least once.
-        // Do this by scheduling them through the executor's global queue; the executor
-        // will then schedule this task group on the next `Executor::run()`.
-        let executor_shared = self.executor_shared.as_ref().unwrap().clone();
-        for task_index in self.tasks.iter().map(|(task_index, _)| task_index) {
-            executor_shared.schedule_task(task_group_id, task_index);
-        }
+    fn attached_to_executor(&mut self) {
+        assert!(self.tasks.is_empty());
     }
     
     fn take_new_task_groups(&mut self) -> Vec<Box<dyn TaskGroupTrait>> {
@@ -264,55 +282,46 @@ pub(crate) type UntypedTaskGroup = Box<dyn TaskGroupTrait>;
 /// Handle passed into tasks to interact with the task group
 /// 'task lifetime ensures that the handle does not outlive the task
 pub struct DyadHandle<'task, S, C> {
-    task_group_shared: &'task mut Rc<RefCell<TaskGroupShared<S>>>,
+    task_group_shared: &'task Rc<RefCell<TaskGroupShared<S>>>,
     task_index: usize,
     context: DyadContext<C>,
     phantom: PhantomData<*mut &'task ()>, // Invariant over 'task
 }
 
 impl<'task, S: 'static, C: 'static> DyadHandle<'task, S, C> {
-    pub fn spawn_task_group<NS: 'static, TG: IntoTaskGroup<NS, C>>(&mut self, tg: TG) -> TG::Handle{
-        let task_group = TaskGroup::new(tg, self.context.clone());
-        let handle = task_group.get_handle();
+    pub fn spawn_task_group<TG: IntoTaskGroup<Context = C>>(
+        &mut self,
+        tg: TG
+    ) -> TG::Handle<'task> {
+        let executor_info = self.task_group_shared.borrow().executor_info.clone();
+        let mut task_group = TaskGroup::new(executor_info, tg, self.context.clone());
+        let handle = self.create_ref_to(&mut task_group);
         self.task_group_shared.borrow_mut().new_task_groups.push(Box::new(task_group));
-        handle.into()
+        TG::new_handle(handle)
     }
 
-    pub fn spawn_task_group_with_context<NS, NC, TG>(&mut self, tg: TG, mut c: NC) -> TG::Handle
-    where
-        NS: 'static,
-        NC: 'static + ChildDyadContext<Parent = C>,
-        TG: IntoTaskGroup<NS, NC>
+    pub fn spawn_task_group_with_context<TGC: IntoTaskGroupAndContext>(
+        &mut self,
+        tgc: TGC,
+    ) -> <TGC::TG as IntoTaskGroup>::Handle<'task> 
+        where
+            TGC::Context: ChildDyadContext<Parent = C>,
     {
+        let (tg, mut c) = tgc.into_task_group_and_context();
         c.parent_holder_mut().set_parent(self.context.clone());
-        let task_group = TaskGroup::new(tg, DyadContext::new(c));
-        let handle = task_group.get_handle();
+        
+        let executor_info = self.task_group_shared.borrow().executor_info.clone();
+        let mut task_group = TaskGroup::new(executor_info, tg, DyadContext::new(c));
+        let handle = self.create_ref_to(&mut task_group);
         self.task_group_shared.borrow_mut().new_task_groups.push(Box::new(task_group));
-        handle.into()
+        <TGC::TG as IntoTaskGroup>::new_handle(handle)
     }
 
-    pub fn spawn<F>(&mut self, f: F)
+    pub fn spawn_task<F>(&mut self, f: F)
     where
         F: for<'a> AsyncFnOnce(&'a mut DyadHandle<'_, S, C>) + 'static,
     {
-        let mut task_group_shared = self.task_group_shared.clone();
-        let task_index_ref_cell = Rc::new(RefCell::new(0usize));
-        let task_index = task_index_ref_cell.clone();
-        let context = self.context.clone();
-        let task_future = async move {
-            let task_index = *task_index.borrow();
-            let mut dyad_handle = DyadHandle {
-                task_group_shared: &mut task_group_shared,
-                task_index,
-                context,
-                phantom: PhantomData,
-            };
-            f(&mut dyad_handle).await;
-        };
-        self.task_group_shared
-            .borrow_mut()
-            .new_tasks
-            .push((Box::pin(task_future), task_index_ref_cell));
+        TaskGroupShared::add_task(&self.task_group_shared, f, self.context.clone());
     }
 
     pub fn modify<R, F: FnOnce(&mut S) -> R>(&mut self, f: F) -> R {
@@ -384,6 +393,29 @@ impl<'task, S: 'static, C: 'static> DyadHandle<'task, S, C> {
     }
 }
 
+impl<'task, S: 'static, C: 'static> DyadHandle<'task, S, C> {
+    fn create_ref_to<NS: 'static, NC: 'static>(&self, tg: &mut TaskGroup<NS, NC>) -> TaskScopedRef<'task, NS> {
+        let mut shared_mut = tg.shared.borrow_mut();
+        let handle_info = TaskGroupHandleInfo { waker: Waker::noop().clone() };
+        let handle_index = shared_mut.group_handles.insert(handle_info);
+        if handle_index >= shared_mut.group_handle_predicates.len() {
+            shared_mut.group_handle_predicates.resize(handle_index + 1, None);
+        }
+
+        let source = self.task_group_shared.borrow().task_group_id;
+        let target = shared_mut.task_group_id;
+        let gc_table = shared_mut.executor_info.gc_table.clone();
+        std::mem::drop(shared_mut);
+
+        TaskScopedRef {
+            task_group_shared: tg.shared.clone(),
+            handle_index,
+            gc_info: GroupRefInfo::new_ref(gc_table, source, target),
+            phantom: self.phantom,
+        }
+    }
+}
+
 pub struct TaskEntry {
     task: Task,
     waker: Waker,
@@ -394,14 +426,14 @@ pub struct Task {
 }
 
 struct TaskWaker {
-    executor_shared: Arc<ExecutorShared>,
+    executor_scheduler: Arc<ExecutorScheduler>,
     task_group_id: usize,
     task_index: usize,
 }
 
 impl Wake for TaskWaker {
     fn wake(self: Arc<Self>) {
-        self.executor_shared
+        self.executor_scheduler
             .schedule_task(self.task_group_id, self.task_index);
     }
 }
@@ -520,68 +552,79 @@ impl Iterator for BitmapIter {
     }
 }
 
-pub struct DyadSpawner<S, C> {
-    task_group: TaskGroup<S, C>,
-}
+pub trait IntoTaskGroup {
+    type State: 'static;
+    type Context: 'static;
+    type Handle<'task>: TaskScopedHandle<'task, TG = Self>;
+    type HandleResidue: 'static;
 
-impl<S: 'static, C: 'static> DyadSpawner<S, C> {
-    pub fn spawn_task<F>(&mut self, f: F)
-    where
-        F: for<'a> AsyncFnOnce(&'a mut DyadHandle<S, C>) + 'static,
-    {
-        self.task_group.spawn(f);
-    }
-    
-    pub fn spawn_task_group<NS: 'static, TG: IntoTaskGroup<NS, C>>(&mut self, tg: TG) -> TG::Handle {
-        let task_group = TaskGroup::new(tg, self.task_group.context.clone());
-        let handle = task_group.get_handle();
-        self.task_group.shared.borrow_mut().new_task_groups.push(Box::new(task_group));
-        handle.into()
-    }
-
-    pub fn spawn_task_group_with_context<NS, NC, TG>(&mut self, tg: TG, mut c: NC) -> TG::Handle
-    where
-        NS: 'static,
-        NC: 'static + ChildDyadContext<Parent = C>,
-        TG: IntoTaskGroup<NS, NC>
-    {
-        c.parent_holder_mut().set_parent(self.task_group.context.clone());
-        let task_group = TaskGroup::new(tg, DyadContext::new(c));
-        let handle = task_group.get_handle();
-        self.task_group.shared.borrow_mut().new_task_groups.push(Box::new(task_group));
-        handle.into()
-    }
-}
-
-pub trait IntoTaskGroup<S: 'static, C: 'static> {
-    type Handle : From<TaskGroupHandle<S>>;
     const SHUTDOWN_ON_LAST_HANDLE_DROP: bool;
-    fn into_task_group(self) -> (S, impl FnOnce(&mut DyadSpawner<S, C>));
+    
+    fn into_task_group(
+        self
+    ) -> (
+        Self::State,
+        impl for<'a> AsyncFnOnce(&'a mut DyadHandle<Self::State, Self::Context>) + 'static
+    );
+
+    fn new_handle<'task>(
+        reference: TaskScopedRef<'task, Self::State>,
+    ) -> Self::Handle<'task>;
+
+    fn split_handle<'task>(
+        handle: Self::Handle<'task>,
+    ) -> (OpaqueTaskScopedRef<'task, Self::State>, Self::HandleResidue);
+
+    fn rebuild_handle<'task>(
+        reference: TaskScopedRef<'task, Self::State>,
+        residue: Self::HandleResidue,
+    ) -> Self::Handle<'task>;
 }
 
-impl<S: 'static, C: 'static, F> IntoTaskGroup<S, C> for (S, F)
-where
-    F: FnOnce(&mut DyadSpawner<S, C>),
-{
-    type Handle = ();
-    const SHUTDOWN_ON_LAST_HANDLE_DROP: bool = false;
+pub trait TaskScopedHandle<'task> where Self: Sized {
+    type TG: IntoTaskGroup<Handle<'task> = Self>;
 
-    fn into_task_group(self) -> (S, impl FnOnce(&mut DyadSpawner<S, C>)) {
-        self
+    fn into_group_scoped(self) -> GroupScopedHandle<Self::TG> {
+        let (opaque_ref, residue) = Self::TG::split_handle(self);
+        GroupScopedHandle {
+            group_scoped_ref: opaque_ref.0.into_group_scoped(),
+            residue
+        }
+    }
+
+    fn into_unbound(self) -> UnboundHandle<Self::TG> {
+        let (opaque_ref, residue) = Self::TG::split_handle(self);
+        UnboundHandle {
+            unbound_ref: opaque_ref.0.into_unbound(),
+            residue
+        }
     }
 }
+
+pub struct GroupScopedHandle<TG: IntoTaskGroup> {
+    group_scoped_ref: GroupScopedRef<TG::State>,
+    residue: TG::HandleResidue,
+}
+
+pub struct UnboundHandle<TG: IntoTaskGroup> {
+    unbound_ref: UnboundRef<TG::State>,
+    residue: TG::HandleResidue,
+}
+
 
 #[must_use]
-pub struct TaskGroupHandle<S> {
+pub struct TaskScopedRef<'task, S> {
     task_group_shared: Rc<RefCell<TaskGroupShared<S>>>,
     handle_index: usize,
+    gc_info: GroupRefInfo,
+    phantom: PhantomData<*mut &'task ()>,
 }
 
 struct TaskGroupHandleInfo {
     waker: Waker,
 }
 
-impl<S> TaskGroupHandle<S> {
+impl<'task, S> TaskScopedRef<'task, S> {
     pub fn access<R, F: FnOnce(&S) -> R>(&self, f: F) -> R {
         let shared = self.task_group_shared.borrow();
         f(&shared.state)
@@ -601,11 +644,11 @@ impl<S> TaskGroupHandle<S> {
             shared.group_handle_predicates[self.handle_index] = Some(predicate);
         }
 
-        struct WaitUntil<'a, S> {
-            handle: &'a mut TaskGroupHandle<S>,
+        struct WaitUntil<'a, 'task, S> {
+            handle: &'a mut TaskScopedRef<'task, S>,
         }
 
-        impl<'a, S> Future for WaitUntil<'a, S> {
+        impl<'a, 'task, S> Future for WaitUntil<'a, 'task, S> {
             type Output = ();
         
             fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -623,7 +666,7 @@ impl<S> TaskGroupHandle<S> {
             }
         }
 
-        impl<'a, S> Drop for WaitUntil<'a, S> {
+        impl<'a, 'task, S> Drop for WaitUntil<'a, 'task, S> {
             fn drop(&mut self) {
                 let mut shared_mut = self.handle.task_group_shared.borrow_mut();
                 shared_mut.group_handle_predicates[self.handle.handle_index] = None;        
@@ -632,11 +675,148 @@ impl<S> TaskGroupHandle<S> {
 
         WaitUntil { handle: self }.await;
     }
+
+    pub fn into_group_scoped(self) -> GroupScopedRef<S> {
+        GroupScopedRef {
+            task_group_shared: self.task_group_shared,
+            handle_index: self.handle_index,
+            gc_info: self.gc_info,
+        }
+    }
+
+    pub fn into_unbound(self) -> UnboundRef<S> {
+        UnboundRef {
+            task_group_shared: self.task_group_shared,
+            handle_index: self.handle_index,
+            gc_info: RootRefInfo::new(
+                self.gc_info.gc_table.clone(),
+                self.gc_info.target,
+            ),
+        }
+    }
 }
 
-impl<S> From<TaskGroupHandle<S>> for () {
-    fn from(_: TaskGroupHandle<S>) -> Self {
-        ()
+pub struct OpaqueTaskScopedRef<'task, S>(TaskScopedRef<'task, S>);
+
+impl<'task, S> From<TaskScopedRef<'task, S>> for OpaqueTaskScopedRef<'task, S> {
+    fn from(value: TaskScopedRef<'task, S>) -> Self {
+        Self(value)
+    }
+}
+
+struct GroupScopedRef<S> {
+    task_group_shared: Rc<RefCell<TaskGroupShared<S>>>,
+    handle_index: usize,
+    gc_info: GroupRefInfo,
+}
+
+impl<S> GroupScopedRef<S> {
+    pub fn bind_to_task<'task, C>(self, dh: &DyadHandle<'task, S, C>) -> TaskScopedRef<'task, S>{
+        if dh.task_group_shared.borrow().task_group_id != self.gc_info.source {
+            panic!("GroupScopedRef can only bind in same task group")
+        }
+        TaskScopedRef {
+            task_group_shared: self.task_group_shared,
+            handle_index: self.handle_index,
+            gc_info: self.gc_info,
+            phantom: dh.phantom,
+        }
+    }
+}
+
+struct UnboundRef<S> {
+    task_group_shared: Rc<RefCell<TaskGroupShared<S>>>,
+    handle_index: usize,
+    gc_info: RootRefInfo,
+}
+
+impl<S> UnboundRef<S> {
+    pub fn bind_to_task<'task, C>(self, dh: &DyadHandle<'task, S, C>) -> TaskScopedRef<'task, S>{
+        let source = dh.task_group_shared.borrow().task_group_id;
+        let gc_info = GroupRefInfo {
+            gc_table: self.gc_info.gc_table.clone(),
+            source,
+            target: self.gc_info.target_group_id,
+        };
+        TaskScopedRef {
+            task_group_shared: self.task_group_shared,
+            handle_index: self.handle_index,
+            gc_info: gc_info,
+            phantom: dh.phantom,
+        }
+    }
+}
+
+pub struct OpaqueHandleTaskGroup<S, C, F> {
+    pub state: S,
+    pub context: Option<C>,
+    pub first_task: F,
+}
+
+impl<S: 'static, C: 'static, F> IntoTaskGroup for OpaqueHandleTaskGroup<S, C, F>
+where
+    F: for<'a> AsyncFnOnce(&'a mut DyadHandle<S, C>) + 'static,
+{
+    type State = S;
+    type Context = C;
+    type Handle<'task> = OpaqueHandle<'task, Self>;
+    type HandleResidue = ();
+    
+    const SHUTDOWN_ON_LAST_HANDLE_DROP: bool = false;
+    
+    fn into_task_group(self) -> (S, impl for<'a> AsyncFnOnce(&'a mut DyadHandle<S, C>) + 'static) {
+        (self.state, self.first_task)
+    }
+    
+    fn new_handle<'task>(
+        reference: TaskScopedRef<'task, Self::State>,
+    ) -> Self::Handle<'task> {
+        OpaqueHandle(reference)
+    }
+    
+    fn split_handle<'task>(
+        handle: Self::Handle<'task>,
+    ) -> (OpaqueTaskScopedRef<'task, Self::State>, Self::HandleResidue) {
+        (handle.into(), ())
+    }
+    
+    fn rebuild_handle<'task>(
+        reference: TaskScopedRef<'task, Self::State>,
+        _residue: Self::HandleResidue,
+    ) -> Self::Handle<'task> {
+        OpaqueHandle(reference)
+    }
+    
+}
+
+
+pub trait IntoTaskGroupAndContext {
+    type TG: IntoTaskGroup<Context = Self::Context>;
+    type Context: 'static;
+
+    fn into_task_group_and_context(self) -> (Self::TG, Self::Context);
+}
+
+impl<TG: IntoTaskGroup> IntoTaskGroupAndContext for (TG, TG::Context)
+{
+    type TG = TG;
+    type Context = TG::Context;
+
+    fn into_task_group_and_context(self) -> (Self::TG, Self::Context) {
+        self
+    }
+}
+
+pub struct OpaqueHandle<'task, TG: IntoTaskGroup>(TaskScopedRef<'task, TG::State>);
+
+
+impl<'task, TG: IntoTaskGroup<Handle<'task> = Self>> TaskScopedHandle<'task> for OpaqueHandle<'task, TG> {
+    type TG = TG;
+}
+
+impl<'task, TG: IntoTaskGroup> From<OpaqueHandle<'task, TG>> for OpaqueTaskScopedRef<'task, TG::State> {
+    fn from(value: OpaqueHandle<'task, TG>) -> Self {
+        Self(value.0)
     }
 }
 
@@ -690,30 +870,23 @@ mod tests {
             }
         }
 
-        impl IntoTaskGroup<Self, ()> for SharedState {
-            
-            fn into_task_group(self) -> (Self, impl FnOnce(&mut DyadSpawner<Self, ()>)) {
-                (self, |spawner| {
-                    spawner.spawn_task(async |dh| {
-                        dh.modify(|s| s.threshold = 5);
-                        dh.spawn(async move |dh| {
-                            for _ in 0..10 {
-                                sleep_cycles(1).await;
-                                dh.modify(|s| s.counter += 1);
-                            }
-                        });
-                        dh.wait_until(|s| s.counter >= s.threshold).await;
-                        println!("Predicate satisfied: counter >= 5");
-                    });
-                })
-            }
-            
-            type Handle = ();
-            
-            const SHUTDOWN_ON_LAST_HANDLE_DROP: bool = false;
-        }
+        let tg = OpaqueHandleTaskGroup {
+            state: SharedState::new(),
+            context: None,
+            first_task: async |dh: &mut DyadHandle<SharedState, _>| {
+                dh.modify(|s| s.threshold = 5);
+                dh.spawn_task(async move |dh| {
+                    for _ in 0..10 {
+                        sleep_cycles(1).await;
+                        dh.modify(|s| s.counter += 1);
+                    }
+                });
+                dh.wait_until(|s| s.counter >= s.threshold).await;
+                println!("Predicate satisfied: counter >= 5");
+            },
+        };
 
-        runtime.executor.add_task_group(SharedState::new(), ());
+        runtime.executor.add_task_group((tg, ()));
         runtime.run();
     }
 }

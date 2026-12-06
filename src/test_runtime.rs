@@ -1,6 +1,6 @@
-use crate::{IntoTaskGroup, DyadSpawner};
+use crate::{DyadHandle, IntoTaskGroup, IntoTaskGroupAndContext};
 use crate::executor::Executor;
-use crate::task_group::TaskGroup;
+use crate::task_group::{OpaqueHandleTaskGroup, TaskGroup};
 use std::cell::RefCell;
 use std::collections::BinaryHeap;
 use std::cmp::Ordering;
@@ -175,27 +175,31 @@ impl TestRuntime {
         self.executor.run();
     }
 
-    pub fn spawn_task_group<S: 'static, C: 'static>(&mut self, task_group: impl IntoTaskGroup<S, C>, context: C) {
-        self.executor.add_task_group(task_group, context);
+    pub fn spawn_task_group(&mut self, tgc: impl IntoTaskGroupAndContext) {
+        self.executor.add_task_group(tgc);
     }
 
     pub fn spawn_task<Fut>(&mut self, fut: Fut)
     where
         Fut: std::future::Future<Output = ()> + 'static,
     {
-        let tg = ((), move |spanwer: &mut DyadSpawner<(), ()>| {
-            spanwer.spawn_task(async move |_| {
+        let tg = OpaqueHandleTaskGroup{
+            state: (),
+            context: None,
+            first_task: async move |dh: &mut DyadHandle<(), ()>| {
                 fut.await;
-            });
-        });
-        self.executor.add_task_group(tg, ());
+            }
+        };
+        self.executor.add_task_group((tg, ()));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::task_group::TaskGroup;
+    use std::marker::PhantomData;
+
+use super::*;
+    use crate::{DyadHandle, task_group::{OpaqueHandleTaskGroup, TaskGroup}};
 
     #[test]
     fn test_sleep_cycles() {
@@ -206,54 +210,45 @@ mod tests {
             sender_done: bool,
         }
 
-        impl IntoTaskGroup<Self, ()> for SharedState {
-            fn into_task_group(self) -> (Self, impl FnOnce(&mut DyadSpawner<Self, ()>)) {
-                (self, |spawner| {
-                    spawner.spawn_task(async |dh| {
-                        for i in 0..5 {
-                            dh.modify(|s| {
-                                s.msgs.push(format!("count {}", i));
-                            });
-                            sleep_cycles(3).await;
-                        }
+        let tg = OpaqueHandleTaskGroup {
+            state: SharedState {
+                msgs: Vec::new(),
+                sender_done: false,
+            },
+            context: None,
+            first_task: async |dh: &mut DyadHandle<SharedState, _>| {
+                dh.spawn_task(async |dh| {
+                    for i in 0..5 {
                         dh.modify(|s| {
-                            s.sender_done = true;
+                            s.msgs.push(format!("count {}", i));
                         });
+                        sleep_cycles(3).await;
+                    }
+                    dh.modify(|s| {
+                        s.sender_done = true;
                     });
+                });
 
-                    spawner.spawn_task(async |dh| {
-                        let mut count = 0;
-                        loop {
-                            dh.wait_until(|s| !s.msgs.is_empty() | s.sender_done).await;
-                            if dh.access(|s| s.sender_done) {
-                                println!("Sender done");
-                                break;
-                            }
-                            count += 1;
-                            println!("receiver waiting at iteration {}", count);
-                            dh.modify(|s| {
-                                for msg in s.msgs.drain(..) {
-                                    println!("Received: {}", msg);
-                                }
-                            });
+                let mut count = 0;
+                loop {
+                    dh.wait_until(|s| !s.msgs.is_empty() | s.sender_done).await;
+                    if dh.access(|s| s.sender_done) {
+                        println!("Sender done");
+                        break;
+                    }
+                    count += 1;
+                    println!("receiver waiting at iteration {}", count);
+                    dh.modify(|s| {
+                        for msg in s.msgs.drain(..) {
+                            println!("Received: {}", msg);
                         }
                     });
-                })
+                }
             }
-            
-            type Handle = ();
-            
-            const SHUTDOWN_ON_LAST_HANDLE_DROP: bool = false;
-            
-        }
-
-        let tg = SharedState {
-            msgs: Vec::new(),
-            sender_done: false,
         };
 
 
-        runtime.executor.add_task_group(tg, ());
+        runtime.executor.add_task_group((tg, ()));
         runtime.run_cycles(20);
         assert!(
             runtime.executor.is_empty(),

@@ -1,58 +1,61 @@
-use std::sync::{Arc, atomic::AtomicBool};
+use std::{cell::RefCell, rc::Rc, sync::{Arc, atomic::AtomicBool}};
 
 use concurrent_queue::ConcurrentQueue;
 use slab::Slab;
 
-use crate::{IntoTaskGroup, task_group::{self, TaskGroup, TaskGroupHandle, UntypedTaskGroup}};
+use crate::{IntoTaskGroup, IntoTaskGroupAndContext, gc::TaskGroupGCTable, task_group::{self, TaskGroup, TaskScopedRef, UnboundHandle, UntypedTaskGroup}};
 use crate::context::DyadContext;
 
 pub struct Executor {
-    task_groups: Slab<TaskGroupEntry>,
-    shared: Arc<ExecutorShared>,
+    task_groups: Vec<Option<TaskGroupEntry>>,
+    shared: ExecutorInfo,
 }
 
 impl Executor {
     pub fn new(notifier: impl Fn() + Send + Sync + 'static) -> Self {
         Executor {
-            task_groups: Slab::new(),
-            shared: Arc::new(ExecutorShared {
-                queue: ConcurrentQueue::unbounded(),
-                notifier: ExecutorNotifier::new(notifier),
-            }),
+            task_groups: Vec::new(),
+            shared: ExecutorInfo {
+                scheduler: Arc::new(ExecutorScheduler {
+                    queue: ConcurrentQueue::unbounded(),
+                    notifier: ExecutorNotifier::new(notifier),
+                }),
+                gc_table: TaskGroupGCTable::new(),
+            }
         }
     }
 
-    pub fn add_task_group<S, C, TG>(&mut self, task_group: TG, context: C) -> TG::Handle
+    pub fn add_task_group<TGC>(&mut self, tgc: TGC) -> UnboundHandle<TGC::TG>
     where
-        S: 'static,
-        C: 'static,
-        TG: IntoTaskGroup<S, C>,
+        TGC: IntoTaskGroupAndContext,
     {
-        let task_group = TaskGroup::new(task_group, DyadContext::new(context));
-        let handle = task_group.get_handle();
+        let (tg, context) = tgc.into_task_group_and_context();
+        let (task_group, handle) = TaskGroup::new_unbound(self.shared.clone(), tg, DyadContext::new(context));
         self.add_task_group_inner(Box::new(task_group));
-        handle.into()
+        handle
     }
 
-    fn add_task_group_inner(&mut self, mut task_group: UntypedTaskGroup) -> usize{
-        let slab_entry = self.task_groups.vacant_entry();
-        let task_group_index = slab_entry.key();
-        task_group.attached_to_executor(self.shared.clone(), task_group_index);
-
-        let entry = TaskGroupEntry {
+    fn add_task_group_inner(&mut self, mut task_group: UntypedTaskGroup) {
+        let id = task_group.id();
+        while id >= self.task_groups.len() {
+            self.task_groups.push(None);
+        }
+        let entry = &mut self.task_groups[id];
+        assert!(entry.is_none());
+        *entry = Some(TaskGroupEntry {
             task_group,
-        };
-        slab_entry.insert(entry);
-        task_group_index
+        });
+        self.task_groups[id].as_mut().unwrap().task_group.attached_to_executor();
     }
 
     pub fn run(&mut self) {
         use std::sync::atomic::Ordering;
 
         let mut waked_task_groups = Vec::new();
+        let mut new_spawned_groups = Vec::new();
         loop {
-            while let Ok((task_group_index, task_index)) = self.shared.queue.pop() {
-                let Some(entry) = self.task_groups.get_mut(task_group_index) else {
+            while let Ok((task_group_index, task_index)) = self.shared.scheduler.queue.pop() {
+                let Some(entry) = self.task_groups[task_group_index].as_mut() else {
                     continue;
                 };
                 entry.task_group.wake_task(task_index);
@@ -63,18 +66,18 @@ impl Executor {
             }
 
             if waked_task_groups.is_empty() {
-                self.shared.notifier.notifed.store(false, Ordering::Release);
+                self.shared.scheduler.notifier.notifed.store(false, Ordering::Release);
 
-                if self.shared.queue.is_empty() {
+                if self.shared.scheduler.queue.is_empty() {
                     break;
                 }
 
-                self.shared.notifier.notifed.store(true, Ordering::Release);
+                self.shared.scheduler.notifier.notifed.store(true, Ordering::Release);
                 continue;
             }
 
             for task_group_index in waked_task_groups.drain(..) {
-                let entry = &mut self.task_groups[task_group_index];
+                let entry = self.task_groups[task_group_index].as_mut().unwrap();
                 entry.task_group.schedule();
                 
                 let new_task_groups = entry.task_group.take_new_task_groups();
@@ -82,8 +85,14 @@ impl Executor {
                     self.task_groups.remove(task_group_index);
                 }
                 for new_task_group in new_task_groups {
+                    new_spawned_groups.push(new_task_group.id());
                     self.add_task_group_inner(new_task_group);
                 };
+            }
+            if !new_spawned_groups.is_empty() {
+                // now waked_task_groups is empty
+                // swap them to schedule new spawned task groups
+                std::mem::swap(&mut waked_task_groups, &mut new_spawned_groups);
             }
         }
     }
@@ -97,12 +106,19 @@ impl Executor {
     }
 }
 
-pub(crate) struct ExecutorShared {
+#[derive(Clone)]
+pub(crate) struct ExecutorInfo {
+    pub scheduler: Arc<ExecutorScheduler>,
+    pub gc_table: TaskGroupGCTable,
+}
+
+
+pub(crate) struct ExecutorScheduler {
     queue: ConcurrentQueue<(usize, usize)>,
     notifier: ExecutorNotifier,
 }
 
-impl ExecutorShared {
+impl ExecutorScheduler {
     pub(crate) fn schedule_task(&self, task_group_index: usize, task_index: usize) {
         self.queue.push((task_group_index, task_index)).unwrap();
         self.notifier.notify();
