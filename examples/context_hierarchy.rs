@@ -1,4 +1,4 @@
-use dyad::{OpaqueHandleTaskGroup, DyadHandle, IntoTaskGroup, IntoTaskGroupAndContext, test_runtime::TestRuntime};
+use dyad::{IntoTaskGroupAndContext, OpaqueHandleTaskGroup, test_runtime::TestRuntime};
 
 struct AppContext {
     logger: Logger,
@@ -33,25 +33,21 @@ struct AppState {
 struct AppRoot;
 
 fn get_root_task_group() -> impl IntoTaskGroupAndContext {
-    let tg = OpaqueHandleTaskGroup {
-        state: (),
-        context: None,
-        first_task: async |dh: &mut DyadHandle<_, AppContext>| {
-            dh.spawn_task(async |dh| {
-                let context = dh.context();
-                context.logger.log(&format!(
-                    "{} v{}\n",
-                    context.app_state.title, context.app_state.version,
-                ));
-            });
-            dh.spawn_task_group_with_context(m1::get_task_group());
-        }
-    };
+    let tg = OpaqueHandleTaskGroup::<(), AppContext>::new((), async |dh| {
+        dh.spawn_task(async |dh| {
+            let context = dh.context();
+            context.logger.log(&format!(
+                "{} v{}\n",
+                context.app_state.title, context.app_state.version,
+            ));
+        });
+        dh.spawn_task_group_with_context(m1::get_task_group());
+    });
     (tg, AppContext::new())
 }
 
 mod m1 {
-    use dyad::{ChildDyadContext, OpaqueHandleTaskGroup, DyadHandle, IntoTaskGroup, IntoTaskGroupAndContext, ParentContextHolder};
+    use dyad::{ChildDyadContext, IntoTaskGroupAndContext, OpaqueHandleTaskGroup, ParentContextHolder};
 
     use crate::AppContext;
     use std::{cell::RefCell, ops::Deref, rc::Rc, task::Context};
@@ -91,21 +87,17 @@ mod m1 {
     }
 
     pub fn get_task_group() -> impl IntoTaskGroupAndContext<Context: ChildDyadContext<Parent = AppContext>> {
-        let tg = OpaqueHandleTaskGroup {
-            state: (),
-            context: None,
-            first_task: async |dh: &mut DyadHandle<_, Module1Context>| {
-                dh.spawn_task(async |dh| {
-                    dh.context().logger.log("m1 hello\n");
-                });
-                dh.spawn_task_group_with_context(m2::get_task_group());
-            }
-        };
+        let tg = OpaqueHandleTaskGroup::<(), Module1Context>::new((), async |dh| {
+            dh.spawn_task(async |dh| {
+                dh.context().logger.log("m1 hello\n");
+            });
+            dh.spawn_task_group_with_context(m2::get_task_group());
+        });
         (tg, Module1Context::new())
     }
 
     mod m2 {
-        use dyad::{ChildDyadContext, OpaqueHandleTaskGroup, DyadHandle, IntoTaskGroup, IntoTaskGroupAndContext, ParentContextHolder};
+        use dyad::{ChildDyadContext, IntoTaskGroupAndContext, OpaqueHandleTaskGroup, ParentContextHolder};
         use std::{cell::Cell, io::Stderr, ops::Deref, task::Context};
 
         use super::Module1Context;
@@ -147,20 +139,16 @@ mod m1 {
         pub(super) struct Module2Root;
 
         pub fn get_task_group() -> impl IntoTaskGroupAndContext<Context: ChildDyadContext<Parent = Module1Context>> {
-            let tg = OpaqueHandleTaskGroup {
-                state: (),
-                context: None,
-                first_task: async |dh: &mut DyadHandle<_, Module2Context>| {
-                    let context = dh.context();
-                    let parent: &Module1Context = context;
-                    parent.add_request(String::from("request from m2"));
-                    context.add_counter(1);
-                    context.logger.log(&format!(
-                        "m2 hello (counter: {})\n",
-                        context.counter.get()
-                    ));
-                }
-            };
+            let tg = OpaqueHandleTaskGroup::<(), Module2Context>::new((), async |dh| {
+                let context = dh.context();
+                let parent: &Module1Context = context;
+                parent.add_request(String::from("request from m2"));
+                context.add_counter(1);
+                context.logger.log(&format!(
+                    "m2 hello (counter: {})\n",
+                    context.counter.get()
+                ));
+            });
             (tg, Module2Context::new())
         }
     }

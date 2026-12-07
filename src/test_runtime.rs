@@ -1,4 +1,4 @@
-use crate::{DyadHandle, IntoTaskGroup, IntoTaskGroupAndContext};
+use crate::IntoTaskGroupAndContext;
 use crate::executor::Executor;
 use crate::task_group::{OpaqueHandleTaskGroup, TaskGroup};
 use std::cell::RefCell;
@@ -183,13 +183,9 @@ impl TestRuntime {
     where
         Fut: std::future::Future<Output = ()> + 'static,
     {
-        let tg = OpaqueHandleTaskGroup{
-            state: (),
-            context: None,
-            first_task: async move |dh: &mut DyadHandle<(), ()>| {
-                fut.await;
-            }
-        };
+        let tg = OpaqueHandleTaskGroup::new((), async move |_dh| {
+            fut.await;
+        });
         self.executor.add_task_group((tg, ()));
     }
 }
@@ -210,13 +206,12 @@ use super::*;
             sender_done: bool,
         }
 
-        let tg = OpaqueHandleTaskGroup {
-            state: SharedState {
+        let tg = OpaqueHandleTaskGroup::new(
+            SharedState {
                 msgs: Vec::new(),
                 sender_done: false,
             },
-            context: None,
-            first_task: async |dh: &mut DyadHandle<SharedState, _>| {
+            async |dh: &mut DyadHandle<_>| {
                 dh.spawn_task(async |dh| {
                     for i in 0..5 {
                         dh.modify(|s| {
@@ -244,8 +239,8 @@ use super::*;
                         }
                     });
                 }
-            }
-        };
+            },
+        );
 
 
         runtime.executor.add_task_group((tg, ()));
