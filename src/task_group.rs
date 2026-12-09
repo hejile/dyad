@@ -89,7 +89,7 @@ impl<TG: IntoTaskGroup> TaskGroup<TG> {
         let tmp_handle = TG::new_handle(TaskScopedRef::<'static, TG> {
             task_group_shared: task_group.shared.clone(),
             handle_index: 0, // we don't use this handle, so it's ok to not create real entry in group_handles
-            gc_info: GroupRefInfo { gc_table, source: id, target: id }, // self reference ref for temp use
+            gc_info: GroupRefInfo::new(gc_table, id, id), // self reference ref for temp use
             phantom: PhantomData,
         });
         let handle = tmp_handle.into_unbound();
@@ -406,7 +406,7 @@ impl<'task, TG: IntoTaskGroup> DyadHandle<'task, TG> {
         TaskScopedRef {
             task_group_shared: tg.shared.clone(),
             handle_index,
-            gc_info: GroupRefInfo::new_ref(gc_table, source, target),
+            gc_info: GroupRefInfo::new(gc_table, source, target),
             phantom: self.phantom,
         }
     }
@@ -686,7 +686,7 @@ impl<'task, TG: IntoTaskGroup> TaskScopedRef<'task, TG> {
             handle_index: self.handle_index,
             gc_info: RootRefInfo::new(
                 self.gc_info.gc_table.clone(),
-                self.gc_info.target,
+                self.gc_info.target(),
             ),
         }
     }
@@ -708,7 +708,7 @@ struct GroupScopedRef<TG: IntoTaskGroup> {
 
 impl<TG: IntoTaskGroup> GroupScopedRef<TG> {
     pub fn bind_to_task<'task, C>(self, dh: &DyadHandle<'task, TG>) -> TaskScopedRef<'task, TG>{
-        if dh.task_group_shared.borrow().task_group_id != self.gc_info.source {
+        if dh.task_group_shared.borrow().task_group_id != self.gc_info.source() {
             panic!("GroupScopedRef can only bind in same task group")
         }
         TaskScopedRef {
@@ -729,11 +729,11 @@ struct UnboundRef<TG: IntoTaskGroup> {
 impl<TG: IntoTaskGroup> UnboundRef<TG> {
     pub fn bind_to_task<'task, C>(self, dh: &DyadHandle<'task, TG>) -> TaskScopedRef<'task, TG>{
         let source = dh.task_group_shared.borrow().task_group_id;
-        let gc_info = GroupRefInfo {
-            gc_table: self.gc_info.gc_table.clone(),
+        let gc_info = GroupRefInfo::new(
+            self.gc_info.gc_table.clone(),
             source,
-            target: self.gc_info.target_group_id,
-        };
+            self.gc_info.target(),
+        );
         TaskScopedRef {
             task_group_shared: self.task_group_shared,
             handle_index: self.handle_index,

@@ -6,12 +6,12 @@ use crate::task_group::TaskScopedRef;
 
 pub(crate) struct GroupRefInfo {
     pub gc_table: TaskGroupGCTable,
-    pub source: usize,
-    pub target: usize,
+    source: usize,
+    target: usize,
 }
 
 impl GroupRefInfo {
-    pub fn new_ref(
+    pub fn new(
         gc_table: TaskGroupGCTable,
         source: usize,
         target: usize,
@@ -23,6 +23,12 @@ impl GroupRefInfo {
             target,
         }
     }
+    pub fn source(&self) -> usize {
+        self.source
+    }
+    pub fn target(&self) -> usize {
+        self.target
+    }
 }
 
 impl Drop for GroupRefInfo {
@@ -33,25 +39,28 @@ impl Drop for GroupRefInfo {
 
 pub(crate) struct RootRefInfo {
     pub gc_table: TaskGroupGCTable,
-    pub target_group_id: usize,
+    target: usize,
 }
 
 impl RootRefInfo {
     pub fn new(
         gc_table: TaskGroupGCTable,
-        target_group_id: usize,
+        target: usize,
     ) -> Self {
-        gc_table.add_root_ref(target_group_id);
+        gc_table.add_root_ref(target);
         Self {
             gc_table,
-            target_group_id,
+            target,
         }
+    }
+    pub fn target(&self) -> usize {
+        self.target
     }
 }
 
 impl Drop for RootRefInfo {
     fn drop(&mut self) {
-        self.gc_table.remove_root_ref(self.target_group_id);
+        self.gc_table.remove_root_ref(self.target);
     }
 }
 
