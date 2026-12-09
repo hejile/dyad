@@ -122,12 +122,12 @@ impl TaskGroupGCTable {
         let outgoing = &mut inner.nodes[source].outgoing;
         let mut done = false;
         let mut index_to_delete = None;
-        for (index, count) in outgoing.iter_mut() {
-            if *index == target {
+        for (index, (ref_target, count)) in outgoing.iter_mut().enumerate() {
+            if *ref_target == target {
                 *count -= 1;
                 done = true;
                 if *count == 0 {
-                    index_to_delete = Some(*index);
+                    index_to_delete = Some(index);
                 }
                 break;
             }
@@ -146,7 +146,7 @@ impl TaskGroupGCTable {
     }
 
     pub fn add_root_ref(&self, target: usize) {
-        self.inner.borrow_mut().nodes[target].root_count -= 1;
+        self.inner.borrow_mut().nodes[target].root_count += 1;
     }
 
     pub fn remove_root_ref(&self, target: usize) {

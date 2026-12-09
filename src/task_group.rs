@@ -15,7 +15,7 @@ use crate::executor::{ExecutorScheduler, ExecutorInfo};
 use crate::gc::{GroupRefInfo, RootRefInfo, TaskGroupGCTable};
 use crate::{ChildDyadContext, task_group};
 
-const INVALID_TASK_INDEX: usize = usize::MAX;
+pub const INVALID_TASK_INDEX: usize = usize::MAX;
 
 pub(crate) struct TaskGroup<TG: IntoTaskGroup> {
     tasks: Slab<TaskEntry>,
@@ -990,12 +990,17 @@ mod tests {
                 (HelloState { counter: 0 }, async |dh| {
                     let mut counter = 0;
                     println!("hello {counter}");
+                    let mut cycles = 0;
                     loop {
-                        sleep_cycles(5);
+                        sleep_cycles(5).await;
                         let new_counter = dh.access(|s| s.counter);
                         if new_counter != counter {
                             counter = new_counter;
                             println!("hello {counter}");
+                        }
+                        cycles += 1;
+                        if cycles > 20 {
+                            break;
                         }
                     }
                 })

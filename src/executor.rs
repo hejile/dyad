@@ -3,7 +3,7 @@ use std::{cell::RefCell, rc::Rc, sync::{Arc, atomic::AtomicBool}};
 use concurrent_queue::ConcurrentQueue;
 use slab::Slab;
 
-use crate::{IntoTaskGroup, IntoTaskGroupAndContext, gc::TaskGroupGCTable, task_group::{self, TaskGroup, TaskScopedRef, UnboundHandle, UntypedTaskGroup}};
+use crate::{IntoTaskGroup, IntoTaskGroupAndContext, gc::TaskGroupGCTable, task_group::{self, TaskGroup, TaskGroupTrait, TaskScopedRef, UnboundHandle, UntypedTaskGroup}};
 use crate::context::DyadContext;
 
 pub struct Executor {
@@ -31,7 +31,9 @@ impl Executor {
     {
         let (tg, context) = tgc.into_task_group_and_context();
         let (task_group, handle) = TaskGroup::new_unbound(self.shared.clone(), tg, DyadContext::new(context));
+        let tg_id = task_group.id();
         self.add_task_group_inner(Box::new(task_group));
+        self.shared.scheduler.schedule_task(tg_id, task_group::INVALID_TASK_INDEX);
         handle
     }
 
@@ -82,7 +84,7 @@ impl Executor {
                 
                 let new_task_groups = entry.task_group.take_new_task_groups();
                 if !entry.task_group.is_live() {
-                    self.task_groups.remove(task_group_index);
+                    self.task_groups[task_group_index] = None;
                 }
                 for new_task_group in new_task_groups {
                     new_spawned_groups.push(new_task_group.id());
@@ -102,7 +104,8 @@ impl Executor {
     }
     
     pub fn is_empty(&self) -> bool {
-        self.task_groups.is_empty()
+        // todo: use gc_table info instead
+        self.task_groups.iter().all(Option::is_none)
     }
 }
 
