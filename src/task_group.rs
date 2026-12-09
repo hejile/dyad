@@ -166,7 +166,6 @@ pub(crate) trait TaskGroupTrait {
     fn schedule(&mut self);
     fn wake_task(&mut self, task_index: usize);
     fn is_live(&self) -> bool;
-    fn attached_to_executor(&mut self);
     fn take_new_task_groups(&mut self) -> Vec<Box<dyn TaskGroupTrait>>;
 }
 
@@ -261,10 +260,6 @@ impl<TG: IntoTaskGroup> TaskGroupTrait for TaskGroup<TG> {
 
     fn is_live(&self) -> bool {
         !self.tasks.is_empty()
-    }
-
-    fn attached_to_executor(&mut self) {
-        assert!(self.tasks.is_empty());
     }
     
     fn take_new_task_groups(&mut self) -> Vec<Box<dyn TaskGroupTrait>> {

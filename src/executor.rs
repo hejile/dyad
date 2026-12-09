@@ -37,7 +37,7 @@ impl Executor {
         handle
     }
 
-    fn add_task_group_inner(&mut self, mut task_group: UntypedTaskGroup) {
+    fn add_task_group_inner(&mut self, task_group: UntypedTaskGroup) {
         let id = task_group.id();
         while id >= self.task_groups.len() {
             self.task_groups.push(None);
@@ -47,7 +47,6 @@ impl Executor {
         *entry = Some(TaskGroupEntry {
             task_group,
         });
-        self.task_groups[id].as_mut().unwrap().task_group.attached_to_executor();
     }
 
     pub fn run(&mut self) {
