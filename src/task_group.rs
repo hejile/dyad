@@ -4,7 +4,7 @@ use std::future::{Future, poll_fn};
 use std::marker::PhantomData;
 use std::ops::{BitAnd, BitOr, Not};
 use std::pin::Pin;
-use std::rc::Rc;
+use std::rc::{self, Rc};
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 
@@ -669,7 +669,7 @@ impl<'task, TG: IntoTaskGroup> TaskScopedRef<'task, TG> {
 
     pub fn into_group_scoped(self) -> GroupScopedRef<TG> {
         GroupScopedRef {
-            task_group_shared: self.task_group_shared,
+            task_group_shared: Rc::downgrade(&self.task_group_shared),
             handle_index: self.handle_index,
             gc_info: self.gc_info,
         }
@@ -696,7 +696,8 @@ impl<'task, TG: IntoTaskGroup> From<TaskScopedRef<'task, TG>> for OpaqueTaskScop
 }
 
 struct GroupScopedRef<TG: IntoTaskGroup> {
-    task_group_shared: Rc<RefCell<TaskGroupShared<TG>>>,
+    // use Weak to prevent TaskGroupShareds of circular referenced task groups living forever.
+    task_group_shared: rc::Weak<RefCell<TaskGroupShared<TG>>>,
     handle_index: usize,
     gc_info: GroupRefInfo,
 }
@@ -707,7 +708,7 @@ impl<TG: IntoTaskGroup> GroupScopedRef<TG> {
             panic!("GroupScopedRef can only bind in same task group")
         }
         TaskScopedRef {
-            task_group_shared: self.task_group_shared,
+            task_group_shared: self.task_group_shared.upgrade().unwrap(),
             handle_index: self.handle_index,
             gc_info: self.gc_info,
             phantom: dh.phantom,
