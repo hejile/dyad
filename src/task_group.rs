@@ -26,6 +26,7 @@ pub(crate) struct TaskGroup<TG: IntoTaskGroup> {
 struct TaskGroupShared<TG: IntoTaskGroup> {
     executor_info: ExecutorInfo,
     task_group_id: usize,
+    life_phase: TaskGroupLifePhase,
     state: TG::State,
     state_changed: bool,
     queue: TaskGroupQueue,
@@ -108,6 +109,7 @@ impl<TG: IntoTaskGroup> TaskGroup<TG> {
             shared: Rc::new(RefCell::new(TaskGroupShared {
                 executor_info,
                 task_group_id: id,
+                life_phase: TaskGroupLifePhase::Alive,
                 state,
                 state_changed: false,
                 queue: TaskGroupQueue::new(),
@@ -166,7 +168,11 @@ pub(crate) trait TaskGroupTrait {
     fn schedule(&mut self);
     fn wake_task(&mut self, task_index: usize);
     fn is_live(&self) -> bool;
-    fn take_new_task_groups(&mut self) -> Vec<Box<dyn TaskGroupTrait>>;
+    fn take_new_task_groups(&mut self) -> Vec<UntypedTaskGroup>;
+    fn life_phase(&self) -> TaskGroupLifePhase;
+    fn set_life_phase(&mut self,life_phase: TaskGroupLifePhase);
+    fn drop_tasks(&mut self);
+    fn run_drop_hook(&mut self);
 }
 
 impl<TG: IntoTaskGroup> TaskGroupTrait for TaskGroup<TG> {
@@ -265,6 +271,26 @@ impl<TG: IntoTaskGroup> TaskGroupTrait for TaskGroup<TG> {
     fn take_new_task_groups(&mut self) -> Vec<Box<dyn TaskGroupTrait>> {
         std::mem::take(&mut self.shared.borrow_mut().new_task_groups)
     }
+    
+    fn life_phase(&self) -> TaskGroupLifePhase {
+        self.shared.borrow().life_phase
+    }
+    
+    fn set_life_phase(&mut self,life_phase: TaskGroupLifePhase) {
+        self.shared.borrow_mut().life_phase =  life_phase;
+    }
+    
+    fn drop_tasks(&mut self) {
+        {
+            let shared = &mut *self.shared.borrow_mut();
+            shared.new_tasks.clear();
+        }
+        self.tasks.clear();
+    }
+    
+    fn run_drop_hook(&mut self) {
+        todo!()
+    }    
 }
 
 // erase TaskGroup type to store in executor slab
@@ -871,6 +897,12 @@ impl<'task, TG: IntoTaskGroup> From<OpaqueHandle<'task, TG>> for OpaqueTaskScope
 
 impl<'task, TG: IntoTaskGroup<Handle<'task> = Self>> TaskScopedHandle<'task> for TaskScopedRef<'task, TG> {
     type TG = TG;
+}
+
+#[derive(Clone, Copy)]
+pub enum TaskGroupLifePhase {
+    Alive,
+    DroppingTasks,
 }
 
 

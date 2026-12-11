@@ -3,7 +3,7 @@ use std::{cell::RefCell, rc::Rc, sync::{Arc, atomic::AtomicBool}};
 use concurrent_queue::ConcurrentQueue;
 use slab::Slab;
 
-use crate::{IntoTaskGroup, IntoTaskGroupAndContext, gc::TaskGroupGCTable, task_group::{self, TaskGroup, TaskGroupTrait, TaskScopedRef, UnboundHandle, UntypedTaskGroup}};
+use crate::{IntoTaskGroup, IntoTaskGroupAndContext, gc::TaskGroupGCTable, task_group::{self, TaskGroupLifePhase, TaskGroup, TaskGroupTrait, TaskScopedRef, UnboundHandle, UntypedTaskGroup}};
 use crate::context::DyadContext;
 
 pub struct Executor {
@@ -96,6 +96,11 @@ impl Executor {
                 std::mem::swap(&mut waked_task_groups, &mut new_spawned_groups);
             }
         }
+
+        {
+            let tgs = self.shared.gc_table.take_dead_nodes();
+            self.drop_task_groups(tgs);
+        }
     }
 
     pub fn task_group_count(&self) -> usize {
@@ -105,6 +110,21 @@ impl Executor {
     pub fn is_empty(&self) -> bool {
         // todo: use gc_table info instead
         self.task_groups.iter().all(Option::is_none)
+    }
+
+    pub fn gc(&mut self) {
+        let tgs = self.shared.gc_table.mark_sweep();
+        self.drop_task_groups(tgs);
+    }
+
+    pub fn drop_task_groups(&mut self, tgs: Vec<usize>) {
+        for tg_id in &tgs {
+            self.task_groups[*tg_id].as_mut().unwrap().task_group.set_life_phase(TaskGroupLifePhase::DroppingTasks);
+        }
+        for tg_id in &tgs {
+            self.task_groups[*tg_id].as_mut().unwrap().task_group.drop_tasks();
+        }
+        // todo: gc unregister and run task group cleanup
     }
 }
 
