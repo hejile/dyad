@@ -1,4 +1,4 @@
-use std::{cell::RefCell, marker::PhantomData, rc::Rc};
+use std::{cell::{Cell, RefCell}, collections::VecDeque, marker::PhantomData, rc::Rc};
 
 use slab::Slab;
 
@@ -157,9 +157,41 @@ impl TaskGroupGCTable {
             inner.dead_nodes.push(target);
         } 
     }
+
+    pub fn mark_sweep(&self) -> Vec<usize> {
+        let inner = &mut *self.inner.borrow_mut();
+        let mut q = Vec::with_capacity(inner.nodes.len());
+        for (index, node) in inner.nodes.iter_mut() {
+            node.marked.set(node.root_count > 0);
+            if node.root_count > 0 {
+                q.push(index);
+            }
+        }
+        let mut i = 0;
+        while i < q.len() {
+            let node_index = q[i];
+            i += 1;
+            let node = &inner.nodes[node_index];
+            for (target, _) in &node.outgoing {
+                let target_node = &inner.nodes[*target];
+                if !target_node.marked.get() {
+                    target_node.marked.set(true);
+                    q.push(*target);
+                }
+            }
+        }
+        q.clear();
+        for (index, node) in inner.nodes.iter_mut() {
+            if !node.marked.get() {
+                q.push(index);
+            }
+        }
+        q
+    }
 }
 
 struct TaskGroupGCNode {
+    marked: Cell<bool>,
     // always-run task group count as 1 root initially.
     root_count: u16,
     ref_count: u32,
@@ -169,9 +201,61 @@ struct TaskGroupGCNode {
 impl TaskGroupGCNode {
     pub fn new(is_root: bool) -> Self {
         Self {
+            marked: Cell::new(false),
             root_count: if is_root { 1 } else { 0 },
             ref_count: 0,
             outgoing: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GroupRefInfo, RootRefInfo, TaskGroupGCTable};
+
+    fn assert_unreachable(gc: &TaskGroupGCTable, expected: &[usize]) {
+        let mut actual = gc.mark_sweep();
+        let mut expected = expected.to_vec();
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn marks_only_nodes_reachable_through_outgoing_edges() {
+        let gc = TaskGroupGCTable::new();
+        let root = gc.allocate_node(false);
+        let a = gc.allocate_node(false);
+        let b = gc.allocate_node(false);
+        let x = gc.allocate_node(false);
+        let y = gc.allocate_node(false);
+        let _root_ref = RootRefInfo::new(gc.clone(), root);
+
+        // root -> a <-> b, x <-> y, y -> b
+        for (source, target) in [(root, a), (a, b), (b, a), (x, y), (y, x), (y, b)] {
+            gc.add_ref(source, target);
+        }
+
+        assert_unreachable(&gc, &[x, y]);
+    }
+
+    #[test]
+    fn recomputes_reachability_after_reference_changes() {
+        let gc = TaskGroupGCTable::new();
+        let root = gc.allocate_node(false);
+        let a = gc.allocate_node(false);
+        let b = gc.allocate_node(false);
+        let _root_ref = RootRefInfo::new(gc.clone(), root);
+        let ref_root_a = GroupRefInfo::new(gc.clone(), root, a);
+
+        gc.add_ref(a, b);
+        gc.add_ref(b, a);
+        assert_unreachable(&gc, &[]);
+
+        drop(ref_root_a);
+        assert_unreachable(&gc, &[a, b]);
+
+        let _root_ref_b = RootRefInfo::new(gc.clone(), b);
+        assert_unreachable(&gc, &[]);
     }
 }
